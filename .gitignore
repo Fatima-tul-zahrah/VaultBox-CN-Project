@@ -1,0 +1,4 @@
+server_storage/
+pending_queue/
+__pycache__/
+*.bin
