@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import socket
@@ -25,6 +26,17 @@ def recv_line(sock):
 def send_json(sock, obj):
     message = json.dumps(obj) + "\n"
     sock.sendall(message.encode("utf-8"))
+
+
+def sha256_file(filepath):
+    hasher = hashlib.sha256()
+    with open(filepath, "rb") as f:
+        while True:
+            chunk = f.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 def format_size(size_bytes):
@@ -90,11 +102,13 @@ def do_upload(sock):
 
     filename = os.path.basename(filepath)
     file_size = os.path.getsize(filepath)
+    file_hash = sha256_file(filepath)
 
     send_json(sock, {
         "cmd": "UPLOAD",
         "filename": filename,
         "size": file_size,
+        "sha256": file_hash,
     })
 
     line = recv_line(sock)
@@ -125,7 +139,10 @@ def do_upload(sock):
         print("[Error] Server closed connection before confirmation.")
         return False
     done_resp = json.loads(done_line)
-    print(f"[Server] {done_resp.get('message', done_resp)}")
+    if done_resp.get("status") == "OK":
+        print(f"[Server] {done_resp.get('message')} (SHA-256: {file_hash[:12]}...)")
+    else:
+        print(f"[Rejected] {done_resp.get('message', 'Upload failed.')}")
     return True
 
 
@@ -147,31 +164,48 @@ def do_download(sock):
 
     safe_name = os.path.basename(resp["filename"])
     file_size = resp["size"]
+    expected_hash = str(resp.get("sha256", "")).strip().lower()
+    if not expected_hash:
+        print("[Error] Server did not send SHA-256 hash.")
+        return True
+
+    tmp_path = os.path.join(DOWNLOAD_DIR, f".{safe_name}.tmp")
     save_path = os.path.join(DOWNLOAD_DIR, safe_name)
 
+    hasher = hashlib.sha256()
     received = 0
     remaining = file_size
     start_time = time.time()
     completed = False
     try:
-        with open(save_path, "wb") as f:
+        with open(tmp_path, "wb") as f:
             while remaining > 0:
                 chunk = sock.recv(min(CHUNK_SIZE, remaining))
                 if not chunk:
                     raise ConnectionError("Server disconnected mid-download.")
                 f.write(chunk)
+                hasher.update(chunk)
                 received += len(chunk)
                 remaining -= len(chunk)
                 show_progress("Download", received, file_size, start_time)
         completed = True
     finally:
-        if not completed and os.path.exists(save_path):
-            os.remove(save_path)
+        if not completed and os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
     if file_size == 0:
         show_progress("Download", 0, 0, start_time)
     print()
-    print(f"[Saved] File downloaded to: {save_path}")
+
+    actual_hash = hasher.hexdigest()
+    if actual_hash != expected_hash:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        print("[Rejected] SHA-256 mismatch! Corrupt download deleted.")
+        return True
+
+    os.replace(tmp_path, save_path)
+    print(f"[Saved & Verified] {save_path} (SHA-256: {actual_hash[:12]}...)")
     return True
 
 
